@@ -1,0 +1,55 @@
+# saga-decoder
+
+Knights of the Ecoverse pictures carry a hidden Solana transaction signature in their pixels.
+This tool reads that signature, fetches the transaction from Solana mainnet, and prints the memo text stored onchain.
+
+```
+$ python saga_decode.py sample/sagalivesonchain_vortex.png
+Signature: 2A1up7ud4zG5NPkQU1TRPZkZBHnsezKqgbEHU3LBJtykNe1rKoMCC5BeC8MLDuNApEJZRvSXxDM1j3akCLvCfRf5
+Fetching the transaction from Solana mainnet ...
+Slot 475814372, 2026-11-30 15:35 UTC, succeeded
+Memo: "Knights of the Ecoverse — #0
+
+The saga lives onchain."
+```
+
+## Use
+
+```
+pip install -r requirements.txt
+python saga_decode.py PICTURE            # decode, then read the memo from a public mainnet RPC
+python saga_decode.py PICTURE --no-fetch # decode only, no network
+python saga_decode.py PICTURE --rpc URL  # use another mainnet RPC
+```
+
+The tool only reads. It makes one `getTransaction` call. It never sends anything and never uses a wallet or key.
+
+## Use the full-size original picture
+
+The signature survives PNG, JPEG (tested at quality 95, 85 and 75) and cropping.
+It does not survive resizing: a copy shrunk to 2/3 size no longer decodes.
+Many sites resize pictures. On X, open the picture and add `name=orig` to the picture address
+(for example `...?format=png&name=orig`) to get the original.
+
+## What it proves, and what it does not
+
+A decoded signature proves only that **this picture points to that transaction**.
+It does not prove that the picture is genuine. Anyone who knows the method can put the same signature
+into another picture. Use the transaction itself (who signed it, and when) to judge where it came from.
+
+## Test
+
+```
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q             # free, no network
+SAGA_LIVE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q # adds one mainnet read
+```
+
+The tests decode the sample picture as PNG, as JPEG quality 75 and as a crop, check that a 2/3-size copy fails,
+and read the memo from a saved copy of the transaction.
+
+## How the signature is hidden
+
+The picture is split into 8 × 8 pixel blocks. Each block carries 4 bits in the signs of pairs of mid-frequency
+DCT coefficients. 20 × 10 blocks form one tile of 800 bits: the 64-byte signature, a CRC32 check and
+32 Reed-Solomon repair bytes. The tile repeats across the picture, so the decoder adds up every copy, tries all
+pixel alignments and tile offsets, and accepts a result only when the CRC32 check matches.

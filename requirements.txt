@@ -1,0 +1,6 @@
+numpy
+pillow
+scipy
+reedsolo
+base58
+pytest

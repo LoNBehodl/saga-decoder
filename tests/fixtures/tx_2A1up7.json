@@ -1,0 +1,69 @@
+{
+ "blockTime": 1796052925,
+ "meta": {
+  "computeUnitsConsumed": 29030,
+  "costUnits": 30087,
+  "err": null,
+  "fee": 5000,
+  "innerInstructions": [],
+  "logMessages": [
+   "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]",
+   "Program log: Memo (len 55): \"Knights of the Ecoverse \u2014 #0\\n\\nThe saga lives onchain.\"",
+   "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr consumed 29030 of 1400000 compute units",
+   "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success"
+  ],
+  "postBalances": [
+   54980000,
+   523015236
+  ],
+  "postTokenBalances": [],
+  "preBalances": [
+   54985000,
+   523015236
+  ],
+  "preTokenBalances": [],
+  "rewards": [],
+  "status": {
+   "Ok": null
+  }
+ },
+ "slot": 475814372,
+ "transaction": {
+  "message": {
+   "accountKeys": [
+    {
+     "pubkey": "7whMmvZq7Bv6EXvuxgiDr177aFhWFfGc36w3y5znu8U",
+     "signer": true,
+     "source": "transaction",
+     "writable": true
+    },
+    {
+     "pubkey": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+     "signer": false,
+     "source": "transaction",
+     "writable": false
+    }
+   ],
+   "instructions": [
+    {
+     "parsed": "Knights of the Ecoverse \u2014 #0\n\nThe saga lives onchain.",
+     "program": "spl-memo",
+     "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
+     "stackHeight": 1
+    }
+   ],
+   "recentBlockhash": "s6LLg2zBhcqPFBgnHzDMushbx4EzwnR8r1e2ovjAnJk",
+   "transactionConfig": {
+    "computeUnitLimit": 1400000,
+    "heapSize": null,
+    "loadedAccountsDataSizeLimit": 67108864,
+    "priorityFee": null
+   }
+  },
+  "signatures": [
+   "2A1up7ud4zG5NPkQU1TRPZkZBHnsezKqgbEHU3LBJtykNe1rKoMCC5BeC8MLDuNApEJZRvSXxDM1j3akCLvCfRf5"
+  ]
+ },
+ "transactionIndex": 444,
+ "version": 1
+}
