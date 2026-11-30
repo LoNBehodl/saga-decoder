@@ -4,3 +4,4 @@ scipy
 reedsolo
 base58
 pytest
+rich

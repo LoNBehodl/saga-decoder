@@ -20,7 +20,14 @@ pip install -r requirements.txt
 python saga_decode.py PICTURE            # decode, then read the memo from a public mainnet RPC
 python saga_decode.py PICTURE --no-fetch # decode only, no network
 python saga_decode.py PICTURE --rpc URL  # use another mainnet RPC
+python saga_decode.py PICTURE --plain    # plain text, no live display
+python saga_decode.py PICTURE --hold     # keep the window open until Enter
 ```
+
+In a terminal, the tool shows the decode live: the picture stays pixelated while the decoder searches
+the 64 pixel alignments. It sharpens only when the seal is found and the checksum passes.
+The sharp picture needs a terminal that draws sixel images, such as Windows Terminal 1.22 or newer.
+When output goes to a file or pipe, the tool prints plain text.
 
 The tool only reads. It makes one `getTransaction` call. It never sends anything and never uses a wallet or key.
 
