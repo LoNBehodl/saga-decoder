@@ -66,3 +66,7 @@ The picture is split into 8 × 8 pixel blocks. Each block carries 4 bits in the 
 DCT coefficients. 20 × 10 blocks form one tile of 800 bits: the 64-byte signature, a CRC32 check and
 32 Reed-Solomon repair bytes. The tile repeats across the picture, so the decoder adds up every copy, tries all
 pixel alignments and tile offsets, and accepts a result only when the CRC32 check matches.
+
+## License
+
+MIT. Free to use, change and share. See `LICENSE`.
