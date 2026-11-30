@@ -17,7 +17,11 @@ The saga lives onchain."
 
 ## Use
 
+Needs Python 3 (tested with 3.14).
+
 ```
+git clone https://github.com/LoNBehodl/saga-decoder
+cd saga-decoder
 pip install -r requirements.txt
 python saga_decode.py PICTURE            # decode, then read the memo from a public mainnet RPC
 python saga_decode.py PICTURE --no-fetch # decode only, no network
@@ -32,6 +36,17 @@ The sharp picture needs a terminal that draws sixel images, such as Windows Term
 When output goes to a file or pipe, the tool prints plain text.
 
 The tool only reads. It makes one `getTransaction` call. It never sends anything and never uses a wallet or key.
+
+## Drag and drop on Windows
+
+Make a shortcut, then drop a picture on it to decode it in a new Windows Terminal window.
+
+1. Right-click the desktop, choose **New > Shortcut**.
+2. As the location, enter (with your own folder):
+   `wt.exe -d "C:\path\to\saga-decoder" python saga_decode.py --hold`
+3. Name it `Saga Decoder` and finish.
+
+Windows adds the dropped picture's path to the end of the command. `--hold` keeps the window open until you press Enter.
 
 ## It survives crops and JPEG
 
