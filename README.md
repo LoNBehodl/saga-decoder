@@ -1,5 +1,7 @@
 # saga-decoder
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
 Knights of the Ecoverse pictures carry a hidden Solana transaction signature in their pixels.
 This tool reads that signature, fetches the transaction from Solana mainnet, and prints the memo text stored onchain.
 
