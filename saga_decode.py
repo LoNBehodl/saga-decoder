@@ -165,7 +165,7 @@ class Show:
         self.con = Console(file=io.StringIO(), color_system="truecolor", force_terminal=True, legacy_windows=False,
                            highlight=False)
         self.cols = os.get_terminal_size().columns
-        self.img, self.name = img, os.path.basename(path)
+        self.img, self.name = img, os.path.basename(os.path.realpath(path))  # realpath: long name, not THE_SA~1.PNG
         self.px = np.asarray(img.convert("RGB").resize((TW, TH * 2), Image.LANCZOS), np.float64)
         self.grey = (self.px @ [0.299, 0.587, 0.114])[..., None] * [0.62, 0.52, 0.36]  # engraving tone
         self.t0 = time.monotonic()
