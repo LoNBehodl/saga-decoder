@@ -24,10 +24,16 @@ python saga_decode.py PICTURE --rpc URL  # use another mainnet RPC
 
 The tool only reads. It makes one `getTransaction` call. It never sends anything and never uses a wallet or key.
 
+## It survives crops and JPEG
+
+The signature repeats across the whole picture in small tiles of 160 × 80 pixels.
+So a crop still decodes, from any part of the picture. Crops as small as 200 × 100 pixels decoded at all six spots tested.
+It also survives saving as JPEG (tested at quality 95, 85 and 75) and as PNG.
+The tests check both: the sample saved as JPEG quality 75, and a 640 × 480 crop.
+
 ## Use the full-size original picture
 
-The signature survives PNG, JPEG (tested at quality 95, 85 and 75) and cropping.
-It does not survive resizing: a copy shrunk to 2/3 size no longer decodes.
+The signature does not survive resizing: a copy shrunk to 2/3 size no longer decodes.
 Many sites resize pictures. On X, open the picture and add `name=orig` to the picture address
 (for example `...?format=png&name=orig`) to get the original.
 
