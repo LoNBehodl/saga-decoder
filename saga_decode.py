@@ -354,7 +354,7 @@ def _show(a, s, img) -> int:
         s.frame(memo_panel(text[:k] + "▌"))
         time.sleep(1 / 30)
     s.log(memo_panel(text))
-    s.log(Text(f"  explorer.solana.com/tx/{sig}", style=DIM))
+    s.log(Text(f"explorer.solana.com/tx/{sig}", style=DIM, justify="center"))
     return hold(a, 0 if found else 3)
 
 
