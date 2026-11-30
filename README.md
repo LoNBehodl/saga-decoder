@@ -5,6 +5,10 @@
 Knights of the Ecoverse pictures carry a hidden Solana transaction signature in their pixels.
 This tool reads that signature, fetches the transaction from Solana mainnet, and prints the memo text stored onchain.
 
+![The sample picture: try it with sample/sagalivesonchain_vortex.png](sample/sagalivesonchain_vortex.png)
+
+The picture above is the sample in `sample/`. Download it and decode it yourself.
+
 ```
 $ python saga_decode.py sample/sagalivesonchain_vortex.png
 Signature: 2A1up7ud4zG5NPkQU1TRPZkZBHnsezKqgbEHU3LBJtykNe1rKoMCC5BeC8MLDuNApEJZRvSXxDM1j3akCLvCfRf5
