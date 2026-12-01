@@ -1,15 +1,18 @@
 """Read the Solana signature hidden in a Knights of the Ecoverse picture, then print its onchain memo.
 
 Read-only: it asks a public mainnet RPC for one transaction. It never sends anything and never uses a wallet or key.
-The decode side is ported from the KoTE chain_print seal (KOTE-SEAL-v1). Tile = 20 x 10 blocks of 8 x 8 px;
-each block carries 4 bits as the sign of 4 mid-band DCT coefficient pair differences. Payload: signature (64 B)
-+ CRC32 (4 B), Reed-Solomon 32 parity -> 100 B. The decoder searches the 64 pixel alignments and 200 tile phases.
+The decode side is ported from the KoTE chain_print seal (KOTE-SEAL-v2, with KOTE-SEAL-v1 fallback).
+KOTE-SEAL-v2: Tile = 20 x 10 blocks of 12 x 12 px (240 x 120 px) at a canonical longest side of 1536 px.
+Each block carries 4 bits in the signs of 4 mid-band DCT coefficient pair differences. Payload: signature (64 B)
++ CRC32 (4 B) + Reed-Solomon 30 parity = 98 B + 2 pilot bytes -> 100 B = 800 bits. Survives X/social resizing,
+JPEG compression, and crops at native scale.
 
-Usage: python saga_decode.py PICTURE [--rpc URL] [--no-fetch] [--plain] [--hold]
+Usage: python saga_decode.py PICTURE [--rpc URL] [--no-fetch] [--plain] [--no-hold]
 """
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import io
 import json
@@ -37,17 +40,39 @@ from scipy.fft import dctn
 RPC = "https://api.mainnet-beta.solana.com"
 MEMO_PROGRAMS = {"MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvLMcVucJwxXeuD728EqVddwnNFTH6"}
 
-B, TX, TY = 8, 20, 10
-PAIRS = [((2, 1), (1, 2)), ((3, 1), (1, 3)), ((2, 2), (3, 0)), ((0, 3), (2, 3))]
-NSYM = 32
-NBITS = (64 + 4 + NSYM) * 8  # 800
-ERASE = (0, 12, 20, 26)
+# --- KOTE-SEAL-v2 constants ---
+B, TX, TY = 12, 20, 10
+CANON = 1536
+PAIRS = [((3, 1), (1, 3)), ((3, 2), (2, 3)), ((4, 0), (0, 4)), ((4, 1), (1, 4))]
+NSYM = 30
+PILOT = b"\xa5\x5a"
+NBYTES = 64 + 4 + NSYM + len(PILOT)  # 100
+NBITS = NBYTES * 8  # 800
+CW_BITS = (64 + 4 + NSYM) * 8  # 784
+ERASE = (0, 10, 18, 24, 28)
+TAU = 9.0
 assert NBITS == TX * TY * len(PAIRS)
 _rs = RSCodec(NSYM)
-_rng = np.random.default_rng(int.from_bytes(hashlib.sha256(b"KOTE-SEAL-v1").digest()[:8], "big"))
-PERM = _rng.permutation(NBITS)  # slot j carries coded bit PERM[j]
+_rng = np.random.default_rng(int.from_bytes(hashlib.sha256(b"KOTE-SEAL-v2").digest()[:8], "big"))
+BYTE_PERM = _rng.permutation(NBYTES)
+PERM = np.concatenate([BYTE_PERM[j] * 8 + np.arange(8) for j in range(NBYTES)])
 WHITE = _rng.integers(0, 2, NBITS).astype(np.uint8)
-WHITE_BY_BIT = WHITE[np.argsort(PERM)]  # whitening seen from the coded-bit side
+WHITE_BY_BIT = WHITE[np.argsort(PERM)]
+PILOT_BITS = np.unpackbits(np.frombuffer(PILOT, np.uint8))
+_pilot_slots = np.argsort(PERM)[CW_BITS:]
+_pilot_tmpl = np.zeros((TY, TX, len(PAIRS)), np.float64)
+_pilot_tmpl.reshape(-1)[_pilot_slots] = (PILOT_BITS ^ WHITE[_pilot_slots]).astype(np.float64) * 2 - 1
+
+# --- Legacy KOTE-SEAL-v1 constants (decode fallback) ---
+_V1_B = 8
+_V1_PAIRS = [((2, 1), (1, 2)), ((3, 1), (1, 3)), ((2, 2), (3, 0)), ((0, 3), (2, 3))]
+_V1_NSYM = 32
+_V1_ERASE = (0, 12, 20, 26)
+_v1_rs = RSCodec(_V1_NSYM)
+_v1_rng = np.random.default_rng(int.from_bytes(hashlib.sha256(b"KOTE-SEAL-v1").digest()[:8], "big"))
+_V1_PERM = _v1_rng.permutation(NBITS)
+_V1_WHITE = _v1_rng.integers(0, 2, NBITS).astype(np.uint8)
+_V1_WHITE_BY_BIT = _V1_WHITE[np.argsort(_V1_PERM)]
 
 
 def _luma(img):
@@ -55,56 +80,151 @@ def _luma(img):
     return 0.299 * a[..., 0] + 0.587 * a[..., 1] + 0.114 * a[..., 2]
 
 
-def _blocks(y):
-    h, w = (y.shape[0] // B) * B, (y.shape[1] // B) * B
-    return dctn(y[:h, :w].reshape(h // B, B, w // B, B).transpose(0, 2, 1, 3), axes=(2, 3), norm="ortho")
+def _blocks(y, b=B):
+    h, w = (y.shape[0] // b) * b, (y.shape[1] // b) * b
+    return dctn(y[:h, :w].reshape(h // b, b, w // b, b).transpose(0, 2, 1, 3), axes=(2, 3), norm="ortho")
 
 
-def _fold(y, oy, ox):
-    c = _blocks(y[oy:, ox:])
+def _fold(y, oy, ox, b=B, pairs=PAIRS, tau=TAU):
+    c = _blocks(y[oy:, ox:], b)
     nby, nbx = c.shape[:2]
-    s = np.tanh(np.stack([c[:, :, p[0], p[1]] - c[:, :, q[0], q[1]] for p, q in PAIRS], axis=-1) / 6.0)
-    f = np.zeros((TY, TX, len(PAIRS)))
+    s = np.tanh(np.stack([c[:, :, p[0], p[1]] - c[:, :, q[0], q[1]] for p, q in pairs], axis=-1) / tau)
+    f = np.zeros((TY, TX, len(pairs)))
     by, bx = np.mgrid[0:nby, 0:nbx]
     np.add.at(f, (by % TY, bx % TX), s)
     return f, nby * nbx
 
 
-def decode(img: Image.Image, top=4, watch=None) -> str | None:
-    """The signature sealed in a picture at native scale (whole or cropped), or None.
+def _try_tile_v2(f, watch=None, top_phases=16):
+    scores = []
+    for py in range(TY):
+        for px in range(TX):
+            rf = np.roll(f, (py, px), axis=(0, 1))
+            scores.append((float((rf * _pilot_tmpl).sum()), rf))
+    scores.sort(key=lambda t: -t[0])
+    for _, rf in scores[:top_phases]:
+        soft = np.empty(NBITS)
+        soft[PERM] = rf.reshape(-1)
+        soft_cw = soft[:CW_BITS]
+        cw = bytes(np.packbits((soft_cw > 0).astype(np.uint8) ^ WHITE_BY_BIT[:CW_BITS]))
+        order = np.argsort(np.abs(soft_cw).reshape(-1, 8).min(axis=1))
+        for ne in ERASE:
+            try:
+                body = _rs.decode(cw, erase_pos=[int(i) for i in order[:ne]] or None)[0]
+            except ReedSolomonError:
+                continue
+            sig, crc = bytes(body[:64]), bytes(body[64:68])
+            if struct.unpack(">I", crc)[0] == zlib.crc32(sig):
+                if watch:
+                    fixed = sum(x != y for x, y in zip(cw, _rs.encode(bytes(body))))
+                    watch("found", rf, fixed)
+                return base58.b58encode(sig).decode()
+    return None
 
-    watch, if given, sees the real work: watch("fold", i, f) for each of the 64 pixel alignments and
-    watch("found", f, repaired) with the winning tile and the number of bytes Reed-Solomon repaired."""
+
+def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
+    w, h = img.size
+    m = max(w, h)
+    targets = []
+    if m <= CANON:
+        targets.append((w, h))
+    if m != CANON:
+        s = CANON / m
+        targets.append((max(1, int(round(w * s))), max(1, int(round(h * s)))))
+    if w == h and m != 1024:
+        targets.append((1024, 1024))
+    small_offs = [(0, 0), (0, 1), (1, 0), (B - 1, 0), (0, B - 1)]
+    step, total = 0, len(targets) * len(small_offs)
+    for tw, th in targets:
+        im = img if (tw, th) == (w, h) else img.convert("RGB").resize((tw, th), Image.LANCZOS)
+        y = _luma(im)
+        if y.shape[0] < TY * B or y.shape[1] < TX * B:
+            continue
+        cands = []
+        for oy, ox in small_offs:
+            if y.shape[0] - oy < TY * B or y.shape[1] - ox < TX * B:
+                continue
+            f, n = _fold(y, oy, ox)
+            step += 1
+            if watch:
+                watch("fold", step, total, f)
+            cands.append((np.abs(f).mean() / max(1, n) ** 0.5, f))
+        cands.sort(key=lambda t: -t[0])
+        for _, f in cands[:3]:
+            sig = _try_tile_v2(f, watch=watch)
+            if sig:
+                return sig
+    if m <= CANON:
+        y = _luma(img)
+        if y.shape[0] >= TY * B + B and y.shape[1] >= TX * B + B:
+            coarse = []
+            step, total = 0, (B // 2) ** 2 + 24
+            for oy in range(0, B, 2):
+                for ox in range(0, B, 2):
+                    f, n = _fold(y, oy, ox)
+                    step += 1
+                    if watch:
+                        watch("fold", step, total, f)
+                    coarse.append((np.abs(f).mean() / max(1, n) ** 0.5, oy, ox, f))
+            coarse.sort(key=lambda t: -t[0])
+            seen = {(oy, ox): (sc, f) for sc, oy, ox, f in coarse}
+            for _, cy, cx, _ in coarse[:6]:
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        oy, ox = (cy + dy) % B, (cx + dx) % B
+                        if (oy, ox) not in seen:
+                            f, n = _fold(y, oy, ox)
+                            step += 1
+                            if watch:
+                                watch("fold", step, max(total, step), f)
+                            seen[(oy, ox)] = (np.abs(f).mean() / max(1, n) ** 0.5, f)
+            all_cands = sorted([(sc, f) for sc, f in seen.values()], key=lambda t: -t[0])
+            for _, f in all_cands[:top]:
+                sig = _try_tile_v2(f, watch=watch)
+                if sig:
+                    return sig
+    return None
+
+
+def _decode_v1(img: Image.Image, top=4, watch=None) -> str | None:
     y = _luma(img)
-    if y.shape[0] < TY * B + B or y.shape[1] < TX * B + B:
+    if y.shape[0] < TY * _V1_B + _V1_B or y.shape[1] < TX * _V1_B + _V1_B:
         return None
     cands = []
-    for oy in range(B):
-        for ox in range(B):
-            f, n = _fold(y, oy, ox)
+    for oy in range(_V1_B):
+        for ox in range(_V1_B):
+            f, n = _fold(y, oy, ox, b=_V1_B, pairs=_V1_PAIRS, tau=6.0)
             cands.append((np.abs(f).mean() / max(1, n) ** 0.5, oy, ox, f))
             if watch:
-                watch("fold", len(cands), f)
+                watch("fold", len(cands), 64, f)
     cands.sort(key=lambda t: -t[0])
     for _, oy, ox, f in cands[:top]:
         for py in range(TY):
             for px in range(TX):
                 soft = np.empty(NBITS)
-                soft[PERM] = np.roll(f, (py, px), axis=(0, 1)).reshape(-1)
-                cw = bytes(np.packbits((soft > 0).astype(np.uint8) ^ WHITE_BY_BIT))
-                order = np.argsort(np.abs(soft).reshape(-1, 8).min(axis=1))  # weakest bit = byte certainty
-                for ne in ERASE:  # errors only first, then erase the least certain bytes
+                soft[_V1_PERM] = np.roll(f, (py, px), axis=(0, 1)).reshape(-1)
+                cw = bytes(np.packbits((soft > 0).astype(np.uint8) ^ _V1_WHITE_BY_BIT))
+                order = np.argsort(np.abs(soft).reshape(-1, 8).min(axis=1))
+                for ne in _V1_ERASE:
                     try:
-                        body = _rs.decode(cw, erase_pos=[int(i) for i in order[:ne]] or None)[0]
+                        body = _v1_rs.decode(cw, erase_pos=[int(i) for i in order[:ne]] or None)[0]
                     except ReedSolomonError:
                         continue
                     sig, crc = bytes(body[:64]), bytes(body[64:68])
                     if struct.unpack(">I", crc)[0] == zlib.crc32(sig):
                         if watch:
-                            fixed = sum(x != y for x, y in zip(cw, _rs.encode(bytes(body))))  # bytes error correction changed
+                            fixed = sum(x != y for x, y in zip(cw, _v1_rs.encode(bytes(body))))
                             watch("found", np.roll(f, (py, px), axis=(0, 1)), fixed)
                         return base58.b58encode(sig).decode()
     return None
+
+
+def decode(img: Image.Image, top=4, watch=None) -> str | None:
+    """The signature sealed in a picture (KOTE-SEAL-v2, resized/cropped/JPEG, or legacy v1), or None.
+
+    watch, if given, sees the real work: watch("fold", i, total, f) for each alignment check and
+    watch("found", f, repaired) with the winning tile and the number of bytes Reed-Solomon repaired."""
+    return _decode_v2(img, top=top, watch=watch) or _decode_v1(img, top=top, watch=watch)
 
 
 def fetch_tx(sig: str, rpc: str = RPC) -> dict | None:
@@ -130,8 +250,6 @@ def memos(tx: dict) -> list[str]:
 
 GOLD, EMBER, BONE, DIM, FAINT, GREEN = "#d9a84e", "#c4553b", "#ece3cf", "#7a705f", "#3a352d", "#9bd98f"
 RUNES = "ᚠᚢᚦᚨᚱᚲᚷᚹᚺᚾᛁᛃᛇᛈᛉᛊᛏᛒᛖᛗᛚᛜᛞᛟ"
-TW, TH = 60, 15  # picture: 60 x 15 cells, half blocks while scanning, a sharp sixel image once decoded
-PIC, TILE, LOG = (6, 3), (6, 67), 22  # screen positions (row, column), 1-based
 FPS = 15
 
 
@@ -140,13 +258,106 @@ def _out(s):
     sys.stdout.flush()
 
 
+def _fit_window(want_cols: int = 116, want_lines: int = 38):
+    """Grow a small terminal to a balanced half-screen window so every panel fits without scrolling."""
+    try:
+        sz = os.get_terminal_size()
+    except OSError:
+        return
+    if sz.columns >= want_cols - 4 and sz.lines >= want_lines - 2:
+        return
+    cols, lines = max(sz.columns, want_cols), max(sz.lines, want_lines)
+    if os.name == "nt" and not os.environ.get("WT_SESSION"):
+        try:
+            k32 = ctypes.windll.kernel32
+            h = k32.GetStdHandle(-11)
+            class _COORD(ctypes.Structure):
+                _fields_ = [("X", ctypes.c_short), ("Y", ctypes.c_short)]
+            class _RECT(ctypes.Structure):
+                _fields_ = [("Left", ctypes.c_short), ("Top", ctypes.c_short), ("Right", ctypes.c_short), ("Bottom", ctypes.c_short)]
+            class _INFO(ctypes.Structure):
+                _fields_ = [("dwSize", _COORD), ("dwCursorPosition", _COORD), ("wAttributes", ctypes.c_ushort),
+                            ("srWindow", _RECT), ("dwMaximumWindowSize", _COORD)]
+            info = _INFO()
+            if k32.GetConsoleScreenBufferInfo(h, ctypes.byref(info)):
+                cols = min(cols, info.dwMaximumWindowSize.X)
+                lines = min(lines, info.dwMaximumWindowSize.Y)
+                k32.SetConsoleScreenBufferSize(h, _COORD(max(info.dwSize.X, cols), max(info.dwSize.Y, lines)))
+                rect = _RECT(0, 0, cols - 1, lines - 1)
+                k32.SetConsoleWindowInfo(h, True, ctypes.byref(rect))
+                return
+        except Exception:
+            pass
+    _out(f"\x1b[8;{lines};{cols}t")
+    time.sleep(0.05)
+
+
+def _term_graphics() -> tuple[bool, tuple[int, int]]:
+    """Ask the terminal (DA1 + CSI 16 t) whether it draws Sixel and its cell size in pixels."""
+    has_sixel = bool(os.environ.get("WT_SESSION"))
+    cell = (10, 20)
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return has_sixel, cell
+    buf = ""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            k32 = ctypes.windll.kernel32
+            hi, ho = k32.GetStdHandle(-10), k32.GetStdHandle(-11)
+            mi, mo = ctypes.c_uint32(), ctypes.c_uint32()
+            if k32.GetConsoleMode(hi, ctypes.byref(mi)) and k32.GetConsoleMode(ho, ctypes.byref(mo)):
+                try:
+                    k32.SetConsoleMode(ho, mo.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+                    k32.SetConsoleMode(hi, (mi.value | 0x0200) & ~0x0006)  # VT input, no echo/line mode
+                    _out("\x1b[c\x1b[16t")
+                    end = time.monotonic() + 0.15
+                    while time.monotonic() < end:
+                        while msvcrt.kbhit():
+                            buf += msvcrt.getwch()
+                        if "c" in buf and "t" in buf:
+                            break
+                        time.sleep(0.005)
+                finally:
+                    k32.SetConsoleMode(hi, mi.value)
+                    k32.SetConsoleMode(ho, mo.value)
+        else:
+            import select
+            import termios
+            fd = sys.stdin.fileno()
+            old = termios.tcgetattr(fd)
+            try:
+                raw = termios.tcgetattr(fd)
+                raw[3] &= ~(termios.ECHO | termios.ICANON)
+                termios.tcsetattr(fd, termios.TCSANOW, raw)
+                _out("\x1b[c\x1b[16t")
+                end = time.monotonic() + 0.15
+                while time.monotonic() < end:
+                    r, _, _ = select.select([fd], [], [], max(0.0, end - time.monotonic()))
+                    if not r:
+                        break
+                    buf += os.read(fd, 256).decode("latin1", errors="ignore")
+                    if "c" in buf and "t" in buf:
+                        break
+            finally:
+                termios.tcsetattr(fd, termios.TCSANOW, old)
+    except Exception:
+        return has_sixel, cell
+    if m := re.search(r"\x1b\[\?([\d;]+)c", buf):
+        has_sixel = "4" in m.group(1).split(";")
+    if m := re.search(r"\x1b\[6;(\d+);(\d+)t", buf):
+        ch, cw = int(m.group(1)), int(m.group(2))
+        if 4 <= cw <= 40 and 8 <= ch <= 80:
+            cell = (cw, ch)
+    return has_sixel, cell
+
+
 def _sixel(img: Image.Image) -> str:
-    """The picture as a sixel image. Windows Terminal draws 10 x 20 sixel pixels per cell."""
+    """The picture as an opaque sixel image."""
     q = img.convert("RGB").quantize(colors=128, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE)
     a = np.asarray(q)
     h, w = a.shape
     pal = np.array(q.getpalette()[: 3 * (int(a.max()) + 1)]).reshape(-1, 3) * 100 // 255
-    out = [f'\x1bP0;1q"1;1;{w};{h}'] + [f"#{i};2;{r};{g};{b}" for i, (r, g, b) in enumerate(pal)]
+    out = [f'\x1bP0;0q"1;1;{w};{h}'] + [f"#{i};2;{r};{g};{b}" for i, (r, g, b) in enumerate(pal)]
     cols = np.arange(w)
     for y0 in range(0, h, 6):
         bits = np.zeros((len(pal), w), np.uint8)
@@ -160,22 +371,38 @@ def _sixel(img: Image.Image) -> str:
 
 
 class Show:
-    def __init__(self, path, img):
+    def __init__(self, path, img, sixel=False, cell=(10, 20)):
         from rich.console import Console
         self.con = Console(file=io.StringIO(), color_system="truecolor", force_terminal=True, legacy_windows=False,
                            highlight=False)
-        self.cols = os.get_terminal_size().columns
+        sz = os.get_terminal_size()
+        self.cols, self.lines = sz.columns, sz.lines
+        self.compact = self.lines < 44
         self.img, self.name = img, os.path.basename(os.path.realpath(path))  # realpath: long name, not THE_SA~1.PNG
-        self.px = np.asarray(img.convert("RGB").resize((TW, TH * 2), Image.LANCZOS), np.float64)
+        self.sixel, self.cell = sixel, cell
+        # Size picture and tile dynamically so every element fits balanced in half-screen or fullscreen windows.
+        self.th = 15 if self.lines >= 42 else (14 if self.lines >= 36 else 12)
+        tile_w = TX * 2
+        gap = 4 if self.cols >= 96 else 2
+        max_tw = min(60, max(26, self.cols - tile_w - gap - 4))
+        cw, ch = cell
+        want_tw = int(round(self.th * (ch / max(1, cw)) * (img.size[0] / max(1, img.size[1]))))
+        self.tw = max(24, min(max_tw, want_tw))
+        block_w = self.tw + gap + tile_w
+        pic_col = max(2, (self.cols - block_w) // 2 + 1)
+        pic_row = 5 if self.compact else 6
+        self.pic = (pic_row, pic_col)
+        self.tile_pos = (pic_row, pic_col + self.tw + gap)
+        self.px = np.asarray(img.convert("RGB").resize((self.tw, self.th * 2), Image.LANCZOS), np.float64)
         self.grey = (self.px @ [0.299, 0.587, 0.114])[..., None] * [0.62, 0.52, 0.36]  # engraving tone
         self.t0 = time.monotonic()
         self.found = False
-        self.folds, self.tile, self.fixed = 0, None, None
-        self.row = LOG  # next free row of the log
+        self.folds, self.total, self.tile, self.fixed = 0, 10, None, None
+        self.row = pic_row + self.th + (1 if self.compact else 2)  # next free row of the log
 
     def put(self, row, col, renderable, width, clear=True):
         """Draw a renderable at a screen position, clearing only its own width. Returns its height."""
-        self.con.file, self.con.width = io.StringIO(), width
+        self.con.file, self.con.width = io.StringIO(), max(1, width)
         self.con.print(renderable, end="")
         lines = self.con.file.getvalue().split("\n")
         erase = f"\x1b[{width}X" if clear else ""
@@ -185,22 +412,25 @@ class Show:
     def log(self, renderable):
         self.row += self.put(self.row, 1, renderable, self.cols)
 
-    def _picture(self, now):
-        t = now - self.t0
-        img = self.grey * min(1.0, t / 0.8)  # fade in
-        if self.folds:  # gold scan band while the decoder searches
-            row = (t * 22) % (TH * 2 + 8) - 4
-            band = np.clip(1 - np.abs(np.arange(TH * 2) - row) / 3, 0, 1)[:, None, None]
-            img = img + band * np.array([90, 62, 18])
-        img = np.clip(img, 0, 255).astype(int)
+    def _halfblocks(self, rgb):
+        img = np.clip(rgb, 0, 255).astype(int)
         out = Text()
-        for r in range(TH):
-            for c in range(TW):
+        for r in range(self.th):
+            for c in range(self.tw):
                 (a, b, cc), (d, e, f) = img[2 * r, c], img[2 * r + 1, c]
                 out.append("▀", style=f"#{a:02x}{b:02x}{cc:02x} on #{d:02x}{e:02x}{f:02x}")
             out.append("\n")
         out.rstrip()
         return out
+
+    def _picture(self, now):
+        t = now - self.t0
+        img = self.grey * min(1.0, t / 0.8)  # fade in
+        if self.folds and not self.found:  # gold scan band while the decoder searches
+            row = (t * 22) % (self.th * 2 + 8) - 4
+            band = np.clip(1 - np.abs(np.arange(self.th * 2) - row) / 3, 0, 1)[:, None, None]
+            img = img + band * np.array([90, 62, 18])
+        return self._halfblocks(img)
 
     def _tile(self):
         grid = Text()
@@ -222,24 +452,24 @@ class Show:
         if self.found:
             state = Text("LOCKED  ", style=f"bold {GREEN}").append(f"{self.fixed} bytes repaired", style=DIM)
         else:
-            bar = int(self.folds / 64 * 20)
-            state = Text(f"ALIGNMENT {self.folds:2d}/64  ", style=GOLD)
+            bar = min(20, int(self.folds / max(1, self.total) * 20))
+            state = Text(f"ALIGNMENT {self.folds:2d}/{self.total:<2d} ", style=GOLD)
             state.append("▰" * bar, style=GOLD).append("▱" * (20 - bar), style=FAINT)
-        return Group(cap, Text(""), grid, Text(""), state)
+        return Group(cap, grid, state) if self.th <= 12 else Group(cap, Text(""), grid, Text(""), state)
 
     def header(self):
         head = Table.grid(expand=True)
         head.add_column()
         head.add_column(justify="right")
-        head.add_row(Text("SAGA DECODER", style=f"bold {GOLD}"), Text("KOTE-SEAL-v1", style=DIM))
+        head.add_row(Text("SAGA DECODER", style=f"bold {GOLD}"), Text("KOTE-SEAL-v2", style=DIM))
         head.add_row(Text("Reads the hidden seal in a picture.", style=BONE),
                      Text(f"{self.name} · {self.img.size[0]}×{self.img.size[1]}", style=DIM))
         self.put(1, 1, Panel(head, box=box.DOUBLE, border_style=GOLD, padding=(0, 2)), self.cols)
 
     def frame(self, live=None):
         if not self.found:
-            self.put(*PIC, self._picture(time.monotonic()), TW, clear=False)  # it fills its own area
-            self.put(*TILE, self._tile(), self.cols - TILE[1])
+            self.put(*self.pic, self._picture(time.monotonic()), self.tw, clear=False)  # it fills its own area
+            self.put(*self.tile_pos, self._tile(), self.cols - self.tile_pos[1])
         if live is not None:
             self.put(self.row, 1, live, self.cols)
 
@@ -263,18 +493,35 @@ class Show:
 
     def resolve(self):
         """Pixelated to sharp: the decoded picture comes into focus."""
-        self.put(*TILE, self._tile(), self.cols - TILE[1])
-        if not os.environ.get("WT_SESSION"):  # no sixel: show the colour picture in half blocks
-            self.grey = self.px
-            self.put(*PIC, self._picture(self.t0 + 9), TW)
+        self.put(*self.tile_pos, self._tile(), self.cols - self.tile_pos[1])
+        if not self.sixel:  # no sixel: animate half-block unpixelation from chunky sepia to full colour
+            steps = (10, 6, 4, 2, 1)
+            for idx, b in enumerate(steps):
+                t = time.monotonic()
+                alpha = (idx + 1) / len(steps)
+                rgb = self.grey * (1.0 - alpha) + self.px * alpha
+                if b > 1:
+                    im = Image.fromarray(np.clip(rgb, 0, 255).astype(np.uint8))
+                    im = im.resize((max(1, self.tw // b), max(1, (self.th * 2) // b)), Image.BOX).resize((self.tw, self.th * 2), Image.NEAREST)
+                    rgb = np.asarray(im, np.float64)
+                self.put(*self.pic, self._halfblocks(rgb), self.tw, clear=False)
+                time.sleep(max(0.0, 0.14 - (time.monotonic() - t)))
             return
-        w, h = TW * 10, TH * 20
+        # Clear half-block glyphs under the picture before drawing opaque sixel frames at exact terminal cell size.
+        _out("".join(f"\x1b[{self.pic[0] + r};{self.pic[1]}H{' ' * self.tw}" for r in range(self.th)))
+        cw, ch = self.cell
+        w, h = self.tw * cw, self.th * ch
         base = self.img.convert("RGB").resize((w, h), Image.LANCZOS)
-        for b in (30, 20, 12, 8, 5, 3, 2, 1):
+        base_a = np.asarray(base, np.float64)
+        sepia_a = (base_a @ [0.299, 0.587, 0.114])[..., None] * [0.62, 0.52, 0.36]
+        steps = (32, 22, 14, 9, 6, 4, 2, 1)
+        for idx, b in enumerate(steps):
             t = time.monotonic()
-            frame = base if b == 1 else base.resize((w // b, h // b), Image.BOX).resize((w, h), Image.NEAREST)
-            _out(f"\x1b[{PIC[0]};{PIC[1]}H" + _sixel(frame))
-            time.sleep(max(0.0, 0.12 - (time.monotonic() - t)))
+            alpha = min(1.0, (idx + 1) / 4)
+            src = base if alpha >= 1.0 else Image.fromarray(np.clip(sepia_a * (1.0 - alpha) + base_a * alpha, 0, 255).astype(np.uint8))
+            frame = src if b == 1 else src.resize((max(1, w // b), max(1, h // b)), Image.BOX).resize((w, h), Image.NEAREST)
+            _out(f"\x1b[{self.pic[0]};{self.pic[1]}H" + _sixel(frame))
+            time.sleep(max(0.0, 0.13 - (time.monotonic() - t)))
 
 
 def stage(text, detail="", done=False, spin=0, color=GOLD):
@@ -286,38 +533,44 @@ def stage(text, detail="", done=False, spin=0, color=GOLD):
     return t
 
 
-def memo_panel(text):
+def memo_panel(text, compact=False):
+    pad = (0, 4) if compact else (1, 4)
     return Padding(Panel(Text(text, style=f"bold {BONE}", justify="center"), box=box.DOUBLE, border_style=GOLD,
-                         title=Text(" THE MEMO ONCHAIN ", style=f"bold {GOLD}"), padding=(1, 4), style="on #1d1810"),
+                         title=Text(" THE MEMO ONCHAIN ", style=f"bold {GOLD}"), padding=pad, style="on #1d1810"),
                    (0, 2))
 
 
 def show_run(a) -> int:
     if os.name == "nt":
         os.system("")  # turn on escape codes in the old Windows console
+    _fit_window()
+    sixel, cell = _term_graphics()
     img = Image.open(a.picture)
-    s = Show(a.picture, img)
+    s = Show(a.picture, img, sixel=sixel, cell=cell)
     _out("\x1b[?25l\x1b[2J")
     try:
         return _show(a, s, img)
     finally:
-        _out(f"\x1b[{s.row + 1};1H\x1b[?25h")
+        _out(f"\x1b[{min(s.lines, s.row + 1)};1H\x1b[?25h")
 
 
 def _show(a, s, img) -> int:
     s.header()
-    s.pause(1.0)
+    s.pause(0.8)
 
     def watch(kind, *args):
         if kind == "fold":
-            s.folds, s.tile = args
+            s.folds, s.total, s.tile = args
         else:
             s.tile, s.fixed = args
-    sig = s.wait(lambda: decode(img, watch=watch),
-                 lambda i: stage("READING PIXELS FOR THE SEAL", "8x8 pixel blocks, 4 bits each", spin=i // 3))
+    t_scan = time.monotonic()
+    live_scan = lambda i: stage("READING PIXELS FOR THE SEAL", "12x12 pixel blocks, 4 bits each", spin=i // 3)
+    sig = s.wait(lambda: decode(img, watch=watch), live_scan)
+    if sig is not None and (rem := 0.9 - (time.monotonic() - t_scan)) > 0:
+        s.pause(rem, live_scan(0))  # let the cypherpunk scan sweep before snapping into focus
     if sig is None:
-        s.log(stage("NO SEAL HERE. COPIES CAN LOSE IT. USE THE FULL-SIZE ORIGINAL.", color=EMBER))
-        return hold(a, 1)
+        s.log(stage("NO SEAL HERE. HEAVY COMPRESSION OR CROPPING CAN ERASE IT.", color=EMBER))
+        return hold(s, a, 1)
     s.found = True  # aligned and checksum passed: only now does the picture come into focus
     s.resolve()
     s.log(stage("SEAL FOUND: SOLANA SIGNATURE", done=True))
@@ -327,40 +580,54 @@ def _show(a, s, img) -> int:
         s.frame(Text("    ").append(sig[:k], style=f"bold {GOLD}").append(noise, style=DIM))
         time.sleep(1 / 30)
     s.log(Text("    ").append(sig, style=f"bold {GOLD}"))
-    s.row += 1
+    if not s.compact:
+        s.row += 1
+    tight = s.lines <= 32
     for flash in range(8):  # the success banner flashes in, then settles
         hot = flash < 4 and flash % 2 == 0
         banner = Text("  ✓  SEAL DECODED  ", style=f"bold {'#14110c on ' + GREEN if hot else GREEN}")
         banner.append("   checksum passed · error correction passed", style=BONE if hot else DIM)
-        s.frame(Panel(banner, box=box.HEAVY, border_style=GREEN))
+        box_view = banner if tight else Panel(banner, box=box.HEAVY, border_style=GREEN)
+        s.frame(box_view)
         time.sleep(0.07)
-    s.log(Panel(banner, box=box.HEAVY, border_style=GREEN))
+    s.log(box_view)
     s.pause(0.6)
     if a.no_fetch:
-        return hold(a, 0)
+        return hold(s, a, 0)
 
     tx = s.wait(lambda: fetch_tx(sig, a.rpc),
                 lambda i: stage("CONSULTING THE LEDGER: SOLANA MAINNET", a.rpc.split("//")[-1], spin=i // 3))
     if tx is None:
         s.log(stage("THE LEDGER HAS NO SUCH TRANSACTION.", color=EMBER))
-        return hold(a, 2)
+        return hold(s, a, 2)
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(tx["blockTime"])) if tx.get("blockTime") else ""
     s.log(stage("TRANSACTION FOUND ON THE LEDGER", f"slot {tx['slot']:,} · {when}", done=True))
-    s.row += 1
+    if not s.compact:
+        s.row += 1
     found = memos(tx)
     text = "\n".join(found) if found else "(this transaction has no memo)"
     t0 = time.monotonic()
     while (k := int((time.monotonic() - t0) / 1.6 * len(text))) < len(text):
-        s.frame(memo_panel(text[:k] + "▌"))
+        s.frame(memo_panel(text[:k] + "▌", compact=s.compact))
         time.sleep(1 / 30)
-    s.log(memo_panel(text))
+    s.log(memo_panel(text, compact=s.compact))
+    if s.compact and not a.no_hold:
+        s.log(Text(f"explorer.solana.com/tx/{sig}   ·   press Enter to close", style=DIM, justify="center"))
+        return hold(s, a, 0 if found else 3, footer=False)
     s.log(Text(f"explorer.solana.com/tx/{sig}", style=DIM, justify="center"))
-    return hold(a, 0 if found else 3)
+    return hold(s, a, 0 if found else 3)
 
 
-def hold(a, code):
-    if a.hold:
-        input()
+def hold(s, a, code, footer=True):
+    if not a.no_hold:
+        if footer:
+            if not s.compact:
+                s.row += 1
+            s.log(Text("press Enter to close", style=DIM, justify="center"))
+        try:
+            input()
+        except (EOFError, KeyboardInterrupt):
+            pass
     return code
 
 
@@ -370,7 +637,8 @@ def main(argv=None) -> int:
     ap.add_argument("--rpc", default=RPC, help=f"mainnet RPC address (default {RPC})")
     ap.add_argument("--no-fetch", action="store_true", help="only decode the signature; no network")
     ap.add_argument("--plain", action="store_true", help="plain text output (automatic when not in a terminal)")
-    ap.add_argument("--hold", action="store_true", help="keep the window open until Enter is pressed")
+    ap.add_argument("--hold", action="store_true", help="keep the window open until Enter (default in a terminal)")
+    ap.add_argument("--no-hold", action="store_true", help="exit immediately once done instead of waiting for Enter")
     a = ap.parse_args(argv)
     sys.stdout.reconfigure(encoding="utf-8")  # memos may hold any Unicode; the Windows console default would garble it
     if not a.plain and sys.stdout.isatty():
@@ -379,7 +647,7 @@ def main(argv=None) -> int:
     print(f"Reading {a.picture} ...", flush=True)
     sig = decode(Image.open(a.picture))
     if sig is None:
-        print("No signature found. Use the full-size original picture (on X: add name=orig to the picture address).")
+        print("No signature found. Heavy compression or heavy cropping can erase the seal.")
         return 1
     print(f"Signature: {sig}", flush=True)
     if a.no_fetch:
