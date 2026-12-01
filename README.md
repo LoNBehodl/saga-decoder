@@ -61,7 +61,7 @@ still decode directly without needing `name=orig`. It also survives JPEG compres
 and 400 × 300 crops at native scale.
 
 The decoder automatically falls back to legacy `KOTE-SEAL-v1` (8 × 8 blocks, native scale only) so older
-sealed pictures—including the `v1` sample in `sample/`—still decode as PNG, JPEG quality 75, and crops.
+sealed pictures still decode as PNG, JPEG quality 75, and crops.
 
 ## What it proves, and what it does not
 
@@ -76,8 +76,8 @@ PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q             # free, no netw
 SAGA_LIVE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q # adds one mainnet read
 ```
 
-The tests decode the sample picture as PNG, as JPEG quality 75 and as a crop, check that a 2/3-size copy fails,
-and read the memo from a saved copy of the transaction.
+The tests decode the `v2` sample picture as PNG, as JPEG quality 75, and after X-style resizing (1200 px and 900 px JPEG),
+check 400 × 300 crops on a 1536 px picture, verify legacy `v1` fallback, and read the memo from a saved copy of the transaction.
 
 ## How the signature is hidden
 

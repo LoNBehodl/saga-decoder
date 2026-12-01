@@ -4,8 +4,8 @@ Read-only: it asks a public mainnet RPC for one transaction. It never sends anyt
 The decode side is ported from the KoTE chain_print seal (KOTE-SEAL-v2, with KOTE-SEAL-v1 fallback).
 KOTE-SEAL-v2: Tile = 20 x 10 blocks of 12 x 12 px (240 x 120 px) at a canonical longest side of 1536 px.
 Each block carries 4 bits in the signs of 4 mid-band DCT coefficient pair differences. Payload: signature (64 B)
-+ CRC32 (4 B) + Reed-Solomon 30 parity = 98 B + 2 pilot bytes -> 100 B = 800 bits. Survives X/social resizing,
-JPEG compression, and crops at native scale.
++ CRC32 (4 B) + Reed-Solomon 30 parity = 98 B + 2 pilot bytes -> 100 B = 800 bits. Survives X/social resizing
+for full-size originals (>= 1024 px), JPEG compression, and 400 x 300 crops on 1536 px originals.
 
 Usage: python saga_decode.py PICTURE [--rpc URL] [--no-fetch] [--plain] [--no-hold]
 """
@@ -43,13 +43,14 @@ MEMO_PROGRAMS = {"MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr", "Memo1UhkJRfHyvL
 # --- KOTE-SEAL-v2 constants ---
 B, TX, TY = 12, 20, 10
 CANON = 1536
+CANON_MIN = 1024
 PAIRS = [((3, 1), (1, 3)), ((3, 2), (2, 3)), ((4, 0), (0, 4)), ((4, 1), (1, 4))]
 NSYM = 30
 PILOT = b"\xa5\x5a"
 NBYTES = 64 + 4 + NSYM + len(PILOT)  # 100
 NBITS = NBYTES * 8  # 800
 CW_BITS = (64 + 4 + NSYM) * 8  # 784
-ERASE = (0, 10, 18, 24, 28)
+ERASE = (0, 6, 12, 18, 24, 28)
 TAU = 9.0
 assert NBITS == TX * TY * len(PAIRS)
 _rs = RSCodec(NSYM)
@@ -126,13 +127,11 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
     w, h = img.size
     m = max(w, h)
     targets = []
-    if m <= CANON:
+    if m == CANON or m < CANON_MIN:
         targets.append((w, h))
     if m != CANON:
         s = CANON / m
         targets.append((max(1, int(round(w * s))), max(1, int(round(h * s)))))
-    if w == h and m != 1024:
-        targets.append((1024, 1024))
     small_offs = [(0, 0), (0, 1), (1, 0), (B - 1, 0), (0, B - 1)]
     step, total = 0, len(targets) * len(small_offs)
     for tw, th in targets:
@@ -150,8 +149,8 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
                 watch("fold", step, total, f)
             cands.append((np.abs(f).mean() / max(1, n) ** 0.5, f))
         cands.sort(key=lambda t: -t[0])
-        for _, f in cands[:3]:
-            sig = _try_tile_v2(f, watch=watch)
+        for idx, (_, f) in enumerate(cands[:3]):
+            sig = _try_tile_v2(f, watch=watch, top_phases=TY * TX if idx == 0 and m < CANON_MIN else 16)
             if sig:
                 return sig
     if m <= CANON:
@@ -179,8 +178,8 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
                                 watch("fold", step, max(total, step), f)
                             seen[(oy, ox)] = (np.abs(f).mean() / max(1, n) ** 0.5, f)
             all_cands = sorted([(sc, f) for sc, f in seen.values()], key=lambda t: -t[0])
-            for _, f in all_cands[:top]:
-                sig = _try_tile_v2(f, watch=watch)
+            for idx, (_, f) in enumerate(all_cands[:top]):
+                sig = _try_tile_v2(f, watch=watch, top_phases=TY * TX if idx == 0 else 16)
                 if sig:
                     return sig
     return None
