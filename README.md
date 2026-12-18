@@ -28,37 +28,51 @@ git clone https://github.com/LoNBehodl/saga-decoder
 cd saga-decoder
 pip install -r requirements.txt
 python saga_decode.py PICTURE            # decode, then read the memo from a public mainnet RPC
-python saga_decode.py PICTURE --no-fetch # decode only, no network
+python saga_decode.py PICTURE --no-fetch # skip the Solana lookup
+python saga_decode.py CLIP.mp4 --no-fetch
+python saga_decode.py --paste --no-fetch # clipboard picture or one copied file
 python saga_decode.py PICTURE --rpc URL  # use another mainnet RPC
 python saga_decode.py PICTURE --plain    # plain text, no live display
 python saga_decode.py PICTURE --no-hold  # exit as soon as decoding finishes
 ```
 
-In a terminal, the tool shows the decode live: the picture stays pixelated while the decoder scans,
+For video, use one local, uncropped MP4 or MKV entry with one v2 seal throughout.
+Animated pictures use the first frame only.
+The decoder combines up to 25 spaced frames and prints plain text.
+Trim compilations to one entry first. A recovered signature alone does not prove who made a clip.
+
+In a terminal, the tool shows the picture decode live: the picture stays pixelated while the decoder scans,
 then unpixelates into focus once the seal is found and the checksum passes. The window stays open until
 you press Enter (pass `--no-hold` to exit immediately).
 The sharp picture needs a terminal that draws sixel images, such as Windows Terminal 1.22 or newer.
 When output goes to a file or pipe, the tool prints plain text.
 
-The tool only reads. It makes one `getTransaction` call. It never sends anything and never uses a wallet or key.
+For offline use, save the file on a local disk and pass `--no-fetch` to skip the Solana lookup.
+Opening a network mount or a cloud placeholder can still cause the operating system to download data.
+On Windows, choose a local file outside symbolic links, junctions and mapped network drives.
+Without `--no-fetch`, a successful decode sends the signature to the selected Solana server to read the transaction.
+The decoder never uses a wallet or key.
 
 ## Drag and drop on Windows
 
-Make a shortcut, then drop a picture on it to decode it in a new Windows Terminal window.
+Make one offline shortcut for pictures, screenshots and single-entry videos.
 
 1. Right-click the desktop, choose **New > Shortcut**.
 2. As the location, enter (with your own folder):
-   `wt.exe --size 116,38 -d "C:\path\to\saga-decoder" python saga_decode.py`
+   `"C:\path\to\python.exe" "C:\path\to\saga-decoder\saga_decode.py" --no-fetch --hold`
 3. Name it `Saga Decoder` and finish.
 
-Windows adds the dropped picture's path to the end of the command. The window stays open until you press Enter.
+Drop one file on the shortcut. Or copy an image or file, open the shortcut and press Enter.
+The window stays open until you press Enter again. For a screenshot, crop away player controls and borders.
+If the screenshot fails, try the original clip. The decoder can combine information from multiple frames.
 
-## It survives X downloads, JPEG and crops
+## Recovery limits
 
 `KOTE-SEAL-v2` embeds the signature in repeating tiles of 240 × 120 pixels (20 × 10 blocks of 12 × 12 pixels)
-at a canonical longest side of 1536 pixels, so pictures right-click-saved from X (resized to 1200 px JPEG)
-still decode directly without needing `name=orig`. It also survives JPEG compression (tested at quality 75)
-and 400 × 300 crops at native scale.
+at a canonical longest side of 1536 pixels. Tests include resized JPEG pictures and native 400 × 300 crops.
+For a screenshot, the decoder compares repeated copies within that image to estimate small shifts and
+changes in scale. It retries the corrected image with the same error correction and checksum.
+Heavy compression, cropping and screen scaling can erase a seal. A single video frame can fail even when the clip decodes.
 
 The decoder automatically falls back to legacy `KOTE-SEAL-v1` (8 × 8 blocks, native scale only) so older
 sealed pictures still decode as PNG, JPEG quality 75, and crops.

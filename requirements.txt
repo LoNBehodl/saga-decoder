@@ -5,3 +5,4 @@ reedsolo
 base58
 pytest
 rich
+opencv-python-headless

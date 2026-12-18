@@ -30,6 +30,142 @@ def test_sample_png(sample):
     assert sd.decode(sample) == SIG
 
 
+def test_realignment_of_noisy_screenshot(sample):
+    import numpy as np
+
+    w, h = 1536, 783
+    image = sample.resize((w, h), Image.LANCZOS)
+    shifted = image.transform((w, h), Image.Transform.AFFINE, (1, 0, 1, 0, 1, 1))
+    noise = np.random.default_rng(42).normal(0, 18, (h, w, 1))
+    picture = Image.fromarray(np.clip(np.asarray(shifted) + noise, 0, 255).astype(np.uint8))
+    weighted = []
+    sd._fold(sd._luma(picture), 0, 0, weighted_tiles=weighted, soft_scale=2)
+    assert sd._try_tile_v2(weighted[0]) is None
+    assert sd.decode(picture) == SIG
+
+
+def test_faint_seal_among_high_contrast_blocks(sample):
+    import numpy as np
+
+    image = np.asarray(sample.resize((1536, 783), Image.LANCZOS)).copy()
+    image[:] = 96 + image // 4
+    rng = np.random.default_rng(42)
+    # Replace half the repeated blocks with strong unrelated detail.
+    h, w = image.shape[:2]
+    blocks = rng.random((h // sd.B + 1, w // sd.B + 1)) < .5
+    mask = blocks.repeat(sd.B, 0).repeat(sd.B, 1)[:h, :w]
+    image[mask] = rng.integers(0, 256, (mask.sum(), 3), dtype=np.uint8)
+    picture = Image.fromarray(image)
+    plain, _ = sd._fold(sd._luma(picture), 0, 0)
+    assert sd._try_tile_v2(plain) is None
+    assert sd.decode(picture) == SIG
+
+
+@pytest.mark.parametrize("sealed,width", [(True, 1536), (True, 960), (False, 1536)])
+def test_video(tmp_path, sample, sealed, width):
+    import cv2
+    import numpy as np
+
+    path = tmp_path / "single entry.mkv"
+    size = (width, 782)
+    picture = sample.resize((1536, 782), Image.LANCZOS).crop((0, 0, *size)) if sealed else Image.new("RGB", size)
+    frame = cv2.cvtColor(np.asarray(picture), cv2.COLOR_RGB2BGR)
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"FFV1"), 25, size)
+    assert writer.isOpened()
+    try:
+        # Each frame carries only a third of the block columns in every tile.
+        columns = np.arange(size[0]) // sd.B % sd.TX % 3
+        for i in range(3):
+            part = frame.copy()
+            part[:, columns != i] = 128
+            writer.write(part)
+    finally:
+        writer.release()
+    assert sd.decode_video(path) == (SIG if sealed else None)
+
+
+@pytest.mark.parametrize("source", ["picture", "file", "drop"])
+def test_offline_input(source, sample, monkeypatch, capsys):
+    monkeypatch.setattr(sd, "fetch_tx", lambda *args: pytest.fail("unexpected network read"))
+    item = sample.copy() if source == "picture" else [str(SAMPLE)]
+    monkeypatch.setattr(sd.ImageGrab, "grabclipboard", lambda: item)
+    monkeypatch.setattr("builtins.input", lambda prompt: f'"{SAMPLE}"' if source == "drop" else "")
+    args = ["--paste"] if source == "picture" else []
+    assert sd.main(args + ["--plain", "--no-fetch"]) == 0
+    assert SIG in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("item", [None, [], ["first", "second"]])
+def test_invalid_clipboard(monkeypatch, item):
+    monkeypatch.setattr(sd.ImageGrab, "grabclipboard", lambda: item)
+    assert sd.main(["--paste", "--no-fetch"]) == 2
+
+
+def test_video_rejects_clipboard_picture(monkeypatch, sample):
+    monkeypatch.setattr(sd.ImageGrab, "grabclipboard", sample.copy)
+    assert sd.main(["--paste", "--video", "--no-fetch"]) == 2
+
+
+def test_animated_picture_reports_first_frame(tmp_path, sample, capsys):
+    path = tmp_path / "animated.png"
+    sample.save(path, save_all=True, append_images=[Image.new("RGB", sample.size)])
+    assert sd.main([str(path), "--plain", "--no-fetch"]) == 0
+    captured = capsys.readouterr()
+    assert SIG in captured.out and "first frame" in captured.err
+
+
+def test_bad_file(tmp_path):
+    path = tmp_path / "bad.mp4"
+    path.write_bytes(b"not media")
+    assert sd.main([str(path), "--no-fetch"]) == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows network paths")
+def test_reject_network_file(monkeypatch):
+    share = r"\\server\share\input.png"
+    monkeypatch.setattr(os.path, "isfile", lambda path: pytest.fail("unexpected file access"))
+    assert sd.main([share, "--no-fetch"]) == 2
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows junctions")
+def test_stop_before_link_target(monkeypatch):
+    from types import SimpleNamespace
+
+    def inspect(path):
+        assert path != SAMPLE
+        return SimpleNamespace(st_reparse_tag=0xA0000003 if path == SAMPLE.parent else 0)
+
+    with monkeypatch.context() as m:
+        m.setattr(os, "lstat", inspect)
+        with pytest.raises(ValueError, match="junctions"):
+            sd._check_local_file(str(SAMPLE))
+
+
+def test_lookup_failure_keeps_signature(monkeypatch, capsys):
+    def offline(*args, **kwargs):
+        raise OSError("offline")
+
+    monkeypatch.setattr(sd.urllib.request, "urlopen", offline)
+    assert sd.main([str(SAMPLE), "--plain"]) == 2
+    captured = capsys.readouterr()
+    assert SIG in captured.out and "Solana lookup failed" in captured.err
+
+
+@pytest.mark.parametrize("flags,expected", [([], 1), (["--hold"], 1), (["--no-hold"], 0)])
+def test_shortcut_holds_on_display_error(monkeypatch, capsys, flags, expected):
+    def broken_display(args, img):
+        raise OSError("damaged picture")
+
+    prompts = []
+    monkeypatch.setattr(sd.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sd.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sd, "show_run", broken_display)
+    monkeypatch.setattr("builtins.input", prompts.append)
+    assert sd.main([str(SAMPLE), "--no-fetch", *flags]) == 2
+    assert "damaged picture" in capsys.readouterr().err
+    assert prompts == ["Press Enter to close."] * expected
+
+
 def test_jpeg_75(sample):
     assert sd.decode(_jpeg(sample, 75)) == SIG
 

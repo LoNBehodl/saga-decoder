@@ -20,14 +20,15 @@ import os
 import re
 import struct
 import sys
-import threading
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import time
 import urllib.request
 import zlib
 
 import base58
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageGrab, UnidentifiedImageError
 from reedsolo import ReedSolomonError, RSCodec
 from rich import box
 from rich.console import Group
@@ -86,13 +87,26 @@ def _blocks(y, b=B):
     return dctn(y[:h, :w].reshape(h // b, b, w // b, b).transpose(0, 2, 1, 3), axes=(2, 3), norm="ortho")
 
 
-def _fold(y, oy, ox, b=B, pairs=PAIRS, tau=TAU):
+def _fold(y, oy, ox, b=B, pairs=PAIRS, tau=TAU, *, weighted_tiles=None, soft_scale=1, regions=None):
     c = _blocks(y[oy:, ox:], b)
     nby, nbx = c.shape[:2]
-    s = np.tanh(np.stack([c[:, :, p[0], p[1]] - c[:, :, q[0], q[1]] for p, q in pairs], axis=-1) / tau)
+    differences = np.stack([c[:, :, p[0], p[1]] - c[:, :, q[0], q[1]] for p, q in pairs], axis=-1)
+    s = np.tanh(differences / tau)
     f = np.zeros((TY, TX, len(pairs)))
     by, bx = np.mgrid[0:nby, 0:nbx]
     np.add.at(f, (by % TY, bx % TX), s)
+    if weighted_tiles is not None:
+        # Strong picture edges can overwhelm a faint fixed seal. Discount
+        # blocks with high contrast, excluding their average brightness.
+        c[:, :, 0, 0] = 0
+        contrast = np.linalg.norm(c, axis=(2, 3))
+        weighted = np.zeros_like(f)
+        votes = s if soft_scale == 1 else np.tanh(differences / (soft_scale * tau))
+        votes = votes / (tau + contrast[..., None])
+        np.add.at(weighted, (by % TY, bx % TX), votes)
+        if regions is not None:
+            regions[oy, ox] = votes
+        weighted_tiles.append(weighted)
     return f, nby * nbx
 
 
@@ -123,8 +137,7 @@ def _try_tile_v2(f, watch=None, top_phases=16):
     return None
 
 
-def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
-    w, h = img.size
+def _target_sizes(w, h):
     m = max(w, h)
     targets = []
     if m == CANON or m < CANON_MIN:
@@ -132,6 +145,57 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
     if m != CANON:
         s = CANON / m
         targets.append((max(1, int(round(w * s))), max(1, int(round(h * s)))))
+    return targets
+
+
+def _realigned_tile(img, size, regions, total):
+    """Estimate a small zoom and translation from agreement between repeated tiles."""
+    import cv2
+
+    center = regions[0, 0]
+    h, w = center.shape[:2]
+    if h < TY * 2 or w < TX * 2:
+        return None
+    # Compare each block only with the other copies of its seal bits.
+    y, x = np.mgrid[1:h-1, 1:w-1]
+    ref = total[y % TY, x % TX] - center[y, x]
+    def agreement(dy, dx):
+        # A -1 pixel offset is the previous block sampled at B - 1.
+        local = regions[dy % B, dx % B][y + dy // B, x + dx // B]
+        return (ref * local).sum(axis=-1)
+
+    # Fit the peak of the local agreement curves. Each displacement is
+    # zoom * block position + translation along the corresponding axis.
+    mid = agreement(0, 0)
+    normal, rhs = np.zeros((3, 3)), np.zeros(3)
+    for axis, pos in enumerate((y, x)):
+        dy, dx = 1 - axis, axis
+        lo, hi = agreement(-dy, -dx), agreement(dy, dx)
+        basis = np.zeros((pos.size, 3))
+        basis[:, 0] = (pos.ravel() + .5) * B
+        basis[:, axis + 1] = 1
+        normal += basis.T @ ((2 * mid - lo - hi).reshape(-1, 1) * basis)
+        rhs += basis.T @ ((hi - lo).ravel() / 2)
+    if np.linalg.eigvalsh(normal)[0] <= 0:
+        return None
+    zoom, dy, dx = np.linalg.solve(normal, rhs)
+    if max(abs(dx), abs(dy), abs(dx + zoom * size[0]), abs(dy + zoom * size[1])) > B / 2:
+        return None
+    sx, sy = img.width / size[0], img.height / size[1]
+    ax, ay = sx * (1 + zoom), sy * (1 + zoom)
+    matrix = np.float32([[ax, 0, sx * dx + (ax - 1) / 2], [0, ay, sy * dy + (ay - 1) / 2]])
+    aligned = cv2.warpAffine(_luma(img).astype(np.float32), matrix, size,
+                             flags=cv2.WARP_INVERSE_MAP | cv2.INTER_LANCZOS4,
+                             borderMode=cv2.BORDER_REFLECT)
+    tiles = []
+    _fold(aligned, 0, 0, weighted_tiles=tiles, soft_scale=2)
+    return tiles[0]
+
+
+def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
+    w, h = img.size
+    m = max(w, h)
+    targets = _target_sizes(w, h)
     small_offs = [(0, 0), (0, 1), (1, 0), (B - 1, 0), (0, B - 1)]
     step, total = 0, len(targets) * len(small_offs)
     for tw, th in targets:
@@ -139,11 +203,13 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
         y = _luma(im)
         if y.shape[0] < TY * B or y.shape[1] < TX * B:
             continue
-        cands = []
+        cands, weighted, regions = [], [], {}
         for oy, ox in small_offs:
             if y.shape[0] - oy < TY * B or y.shape[1] - ox < TX * B:
                 continue
-            f, n = _fold(y, oy, ox)
+            # A single compressed picture lacks temporal averaging. Let stronger
+            # votes retain more of their magnitude before saturation.
+            f, n = _fold(y, oy, ox, weighted_tiles=weighted, soft_scale=2, regions=regions)
             step += 1
             if watch:
                 watch("fold", step, total, f)
@@ -153,6 +219,12 @@ def _decode_v2(img: Image.Image, top=4, watch=None) -> str | None:
             sig = _try_tile_v2(f, watch=watch, top_phases=TY * TX if idx == 0 and m < CANON_MIN else 16)
             if sig:
                 return sig
+        for f in sorted(weighted, key=np.linalg.norm, reverse=True):
+            if sig := _try_tile_v2(f, watch=watch):
+                return sig
+        aligned = _realigned_tile(img, (tw, th), regions, weighted[0])
+        if aligned is not None and (sig := _try_tile_v2(aligned, watch=watch)):
+            return sig
     if m <= CANON:
         y = _luma(img)
         if y.shape[0] >= TY * B + B and y.shape[1] >= TX * B + B:
@@ -226,16 +298,69 @@ def decode(img: Image.Image, top=4, watch=None) -> str | None:
     return _decode_v2(img, top=top, watch=watch) or _decode_v1(img, top=top, watch=watch)
 
 
+def decode_video(path):
+    """Pool aligned v2 votes from one uncropped, single-entry clip."""
+    import cv2
+
+    # Only hand local MP4 or Matroska containers to the video backend.
+    with open(path, "rb") as stream:
+        header = stream.read(12)
+    if header[4:8] != b"ftyp" and not header.startswith(b"\x1a\x45\xdf\xa3"):
+        raise ValueError("Choose a picture or a single-entry MP4 or MKV file.")
+    video = cv2.VideoCapture(os.fspath(path), cv2.CAP_FFMPEG)
+    try:
+        count = int(video.get(cv2.CAP_PROP_FRAME_COUNT))
+        if not video.isOpened() or count < 1:
+            raise ValueError("Cannot read video or determine frame count.")
+        votes = {}
+        index = -1
+        for target in np.linspace(0, count - 1, min(25, count), dtype=int):
+            while index < target:
+                if not video.grab():
+                    raise ValueError("Video ended before the reported frame count.")
+                index += 1
+            ok, frame = video.retrieve()
+            if not ok:
+                raise ValueError("Cannot read video frame.")
+            image = Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            if not votes:
+                dimensions = image.size
+                votes = {size: ([], []) for size in _target_sizes(*dimensions)}
+            if image.size != dimensions:
+                raise ValueError("Video dimensions changed within the clip.")
+            for size, (tiles, weighted) in votes.items():
+                y = _luma(image.resize(size, Image.LANCZOS))
+                tiles.append(_fold(y, 0, 0, weighted_tiles=weighted)[0])
+        for tiles, weighted in votes.values():
+            if sig := _try_tile_v2(np.mean(tiles, axis=0)):
+                return sig
+            # Compression can erase the signal in most frames. Pool the five
+            # strongest repeated patterns and require the same checksum.
+            strongest = sorted(weighted, key=np.linalg.norm, reverse=True)[:5]
+            if sig := _try_tile_v2(np.mean(strongest, axis=0)):
+                return sig
+        return None
+    finally:
+        video.release()
+
+
+class LookupFailed(Exception):
+    """A signature was recovered but the Solana transaction could not be read."""
+
+
 def fetch_tx(sig: str, rpc: str = RPC) -> dict | None:
     """One read-only getTransaction call. None if the RPC does not know the signature."""
     body = {"jsonrpc": "2.0", "id": 1, "method": "getTransaction",
             "params": [sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1, "commitment": "finalized"}]}
-    req = urllib.request.Request(rpc, json.dumps(body).encode(), {"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        reply = json.load(r)
-    if "error" in reply:
-        raise RuntimeError(f"RPC error: {reply['error']}")
-    return reply["result"]
+    try:
+        req = urllib.request.Request(rpc, json.dumps(body).encode(), {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            reply = json.load(r)
+        if "error" in reply:
+            raise LookupFailed(f"RPC error: {reply['error']}")
+        return reply["result"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise LookupFailed(str(exc)) from exc
 
 
 def memos(tx: dict) -> list[str]:
@@ -474,15 +599,14 @@ class Show:
 
     def wait(self, job, live_fn):
         """Animate until the background job finishes; live_fn(i) gives the live stage line."""
-        res = {}
-        th = threading.Thread(target=lambda: res.setdefault("r", job()), daemon=True)
-        th.start()
-        i = 0
-        while th.is_alive():
-            self.frame(live_fn(i))
-            time.sleep(1 / FPS)
-            i += 1
-        return res.get("r")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            result = pool.submit(job)
+            i = 0
+            while not result.done():
+                self.frame(live_fn(i))
+                time.sleep(1 / FPS)
+                i += 1
+            return result.result()
 
     def pause(self, seconds, live=None):
         end = time.monotonic() + seconds
@@ -539,12 +663,11 @@ def memo_panel(text, compact=False):
                    (0, 2))
 
 
-def show_run(a) -> int:
+def show_run(a, img) -> int:
     if os.name == "nt":
         os.system("")  # turn on escape codes in the old Windows console
     _fit_window()
     sixel, cell = _term_graphics()
-    img = Image.open(a.picture)
     s = Show(a.picture, img, sixel=sixel, cell=cell)
     _out("\x1b[?25l\x1b[2J")
     try:
@@ -619,32 +742,97 @@ def _show(a, s, img) -> int:
 
 def hold(s, a, code, footer=True):
     if not a.no_hold:
-        if footer:
+        if footer and s is not None:
             if not s.compact:
                 s.row += 1
             s.log(Text("press Enter to close", style=DIM, justify="center"))
         try:
-            input()
+            input("" if s is not None else "Press Enter to close.")
         except (EOFError, KeyboardInterrupt):
             pass
     return code
 
 
+def _check_local_file(path):
+    if os.name == "nt":
+        drive = os.path.splitdrive(path)[0]
+        if drive.startswith("\\\\") or ctypes.windll.kernel32.GetDriveTypeW(drive + "\\") == 4:
+            raise ValueError("Copy the file to a local drive first.")
+        # Inspect each component before opening its children. Resolving a
+        # junction or symlink first could already contact a remote share.
+        file = Path(path)
+        for part in (*reversed(file.parents), file):
+            if getattr(os.lstat(part), "st_reparse_tag", 0) & 0x20000000:  # name surrogate
+                raise ValueError("Open the local file directly, outside links and junctions.")
+    if not os.path.isfile(path):
+        raise ValueError("Choose one local file.")
+
+
+def read_input(a):
+    if not a.picture and not a.paste:
+        a.picture = input("Drop one file here and press Enter, or press Enter for the clipboard.\n> ").strip().strip('"')
+    if not a.picture:
+        item = ImageGrab.grabclipboard()
+        if isinstance(item, Image.Image):
+            if a.video:
+                item.close()
+                raise ValueError("Video mode needs a copied video file.")
+            a.picture = "Clipboard"
+            return item
+        if not isinstance(item, list) or len(item) != 1:
+            raise ValueError("Copy one picture or one local file first.")
+        a.picture = item[0]
+    a.picture = os.path.abspath(a.picture)
+    _check_local_file(a.picture)
+    if not a.video:
+        try:
+            return Image.open(a.picture)
+        except UnidentifiedImageError:
+            pass
+    return None
+
+
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Decode the Solana signature hidden in a KoTE picture and show its memo.")
-    ap.add_argument("picture")
+    ap = argparse.ArgumentParser(description="Decode a KoTE picture or single-entry video and show its memo.")
+    source = ap.add_mutually_exclusive_group()
+    source.add_argument("picture", nargs="?")
+    source.add_argument("--paste", action="store_true", help="read a copied picture or file")
+    ap.add_argument("--video", action="store_true", help="read one local single-entry clip in plain mode")
     ap.add_argument("--rpc", default=RPC, help=f"mainnet RPC address (default {RPC})")
-    ap.add_argument("--no-fetch", action="store_true", help="only decode the signature; no network")
+    ap.add_argument("--no-fetch", action="store_true", help="decode the signature and skip the Solana lookup")
     ap.add_argument("--plain", action="store_true", help="plain text output (automatic when not in a terminal)")
     ap.add_argument("--hold", action="store_true", help="keep the window open until Enter (default in a terminal)")
     ap.add_argument("--no-hold", action="store_true", help="exit immediately once done instead of waiting for Enter")
     a = ap.parse_args(argv)
-    sys.stdout.reconfigure(encoding="utf-8")  # memos may hold any Unicode; the Windows console default would garble it
-    if not a.plain and sys.stdout.isatty():
-        return show_run(a)
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    pause = sys.stdin.isatty() and (a.hold or sys.stdout.isatty())
+    img = None
+    try:
+        img = read_input(a)
+        if getattr(img, "is_animated", False):
+            print("Animated picture. Reading the first frame only.", file=sys.stderr)
+        if img is not None and not a.plain and sys.stdout.isatty():
+            result = show_run(a, img)
+            pause = False
+            return result
+        print(f"Reading {a.picture} ...", flush=True)
+        sig = decode(img) if img is not None else decode_video(a.picture)
+        return report(a, sig)
+    except LookupFailed as exc:
+        print(f"Signature decoded. Solana lookup failed. {exc}", file=sys.stderr)
+        return 2
+    except (ValueError, OSError, EOFError, NotImplementedError) as exc:
+        print(f"Cannot read input. {exc}", file=sys.stderr)
+        return 2
+    finally:
+        if img is not None:
+            img.close()
+        if pause:
+            hold(None, a, 0)
 
-    print(f"Reading {a.picture} ...", flush=True)
-    sig = decode(Image.open(a.picture))
+
+def report(a, sig):
     if sig is None:
         print("No signature found. Heavy compression or heavy cropping can erase the seal.")
         return 1
