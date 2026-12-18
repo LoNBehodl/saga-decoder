@@ -10,9 +10,10 @@ from PIL import Image
 import saga_decode as sd
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE = ROOT / "sample" / "sagalivesonchain_vortex.png"
+SAMPLE = ROOT / "tests" / "fixtures" / "legacy-parchment.png"
 SIG = "2A1up7ud4zG5NPkQU1TRPZkZBHnsezKqgbEHU3LBJtykNe1rKoMCC5BeC8MLDuNApEJZRvSXxDM1j3akCLvCfRf5"
-MEMO = "Knights of the Ecoverse — #0\n\nThe saga lives onchain."
+CAMPFIRE = "5VyXDm57oePW9KN9fVsQWc2nXzkNU3ueJK1cDoCnWG8QHQsvnX1WBk5aXE18NiDgfoQEviB5D9aLre5Qc2QZf38K"
+MEMO = "Knights of Lore — #000\n\nKnights of Lore is an animated epic fantasy saga and $LORE is it's token. Visit www.knightsoflore.com to learn more. "
 
 
 @pytest.fixture(scope="module")
@@ -257,13 +258,36 @@ def test_legacy_v1_fallback():
     assert sd.decode(sealed.crop((115, 53, 515, 353))) == SIG
 
 
+@pytest.mark.parametrize("failed", [None, False, True])
+def test_campfire_in_terminal(monkeypatch, capsys, failed):
+    monkeypatch.setattr(sd.os, "get_terminal_size", lambda *args: os.terminal_size((116, 42)))
+    monkeypatch.setattr(sd.sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr(sd, "_fit_window", lambda: None)
+    monkeypatch.setattr(sd, "_term_graphics", lambda: (False, (10, 20)))
+    def lookup(sig, rpc):
+        assert failed is not None and sig == CAMPFIRE
+        tx = json.loads((ROOT / "tests" / "fixtures" / "tx_5VyXDm.json").read_text())
+        if failed:
+            tx["meta"]["err"] = {"InstructionError": [0, "InvalidArgument"]}
+        return tx
+
+    monkeypatch.setattr(sd, "fetch_tx", lookup)
+    flags = ["--no-fetch"] if failed is None else []
+    assert sd.main([str(ROOT / "sample" / "Campfire.mkv"), "--no-hold", *flags]) == 0
+    output = capsys.readouterr().out
+    assert ("TRANSACTION FAILED" in output) == (failed is True)
+    assert ("TRANSACTION FOUND ON THE LEDGER" in output) == (failed is False)
+    for part in ("Campfire.mkv", "FRAMES 25/25", "LOCKED", "0 bytes repaired", "SEAL DECODED", CAMPFIRE):
+        assert part in output
+
+
 def test_memo_from_saved_transaction():
-    tx = json.loads((ROOT / "tests" / "fixtures" / "tx_2A1up7.json").read_text())
-    assert tx["slot"] == 475814372
+    tx = json.loads((ROOT / "tests" / "fixtures" / "tx_5VyXDm.json").read_text())
+    assert tx["slot"] == 483106578
     assert sd.memos(tx) == [MEMO]
 
 
 @pytest.mark.skipif(os.environ.get("SAGA_LIVE") != "1", reason="set SAGA_LIVE=1 for the mainnet read")
 def test_live_mainnet():
-    tx = sd.fetch_tx(SIG)
-    assert tx["slot"] == 475814372 and sd.memos(tx) == [MEMO]
+    tx = sd.fetch_tx(CAMPFIRE)
+    assert tx["slot"] == 483106578 and sd.memos(tx) == [MEMO]

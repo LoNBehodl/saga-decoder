@@ -1,25 +1,25 @@
 {
- "blockTime": 1796052925,
+ "blockTime": 1797619167,
  "meta": {
-  "computeUnitsConsumed": 29030,
-  "costUnits": 30087,
+  "computeUnitsConsumed": 59963,
+  "costUnits": 61042,
   "err": null,
   "fee": 5000,
   "innerInstructions": [],
   "logMessages": [
    "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr invoke [1]",
-   "Program log: Memo (len 55): \"Knights of the Ecoverse \u2014 #0\\n\\nThe saga lives onchain.\"",
-   "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr consumed 29030 of 1400000 compute units",
+   "Program log: Memo (len 143): \"Knights of Lore \u2014 #000\\n\\nKnights of Lore is an animated epic fantasy saga and $LORE is it\\'s token. Visit www.knightsoflore.com to learn more. \"",
+   "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr consumed 59963 of 1400000 compute units",
    "Program MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr success"
   ],
   "postBalances": [
-   54980000,
-   523015236
+   54970000,
+   526021236
   ],
   "postTokenBalances": [],
   "preBalances": [
-   54985000,
-   523015236
+   54975000,
+   526021236
   ],
   "preTokenBalances": [],
   "rewards": [],
@@ -27,12 +27,12 @@
    "Ok": null
   }
  },
- "slot": 475814372,
+ "slot": 483106578,
  "transaction": {
   "message": {
    "accountKeys": [
     {
-     "pubkey": "7whMmvZq7Bv6EXvuxgiDr177aFhWFfGc36w3y5znu8U",
+     "pubkey": "8k5wXVNUnyVkxPyMwFpydCnCetiWgubqCA6m92Yz4f3f",
      "signer": true,
      "source": "transaction",
      "writable": true
@@ -46,13 +46,13 @@
    ],
    "instructions": [
     {
-     "parsed": "Knights of the Ecoverse \u2014 #0\n\nThe saga lives onchain.",
+     "parsed": "Knights of Lore \u2014 #000\n\nKnights of Lore is an animated epic fantasy saga and $LORE is it's token. Visit www.knightsoflore.com to learn more. ",
      "program": "spl-memo",
      "programId": "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr",
      "stackHeight": 1
     }
    ],
-   "recentBlockhash": "s6LLg2zBhcqPFBgnHzDMushbx4EzwnR8r1e2ovjAnJk",
+   "recentBlockhash": "7Gg4osSLYW1j5WdLXDLi575uXGSeXdaWhY5Fosd72vj9",
    "transactionConfig": {
     "computeUnitLimit": 1400000,
     "heapSize": null,
@@ -61,9 +61,9 @@
    }
   },
   "signatures": [
-   "2A1up7ud4zG5NPkQU1TRPZkZBHnsezKqgbEHU3LBJtykNe1rKoMCC5BeC8MLDuNApEJZRvSXxDM1j3akCLvCfRf5"
+   "5VyXDm57oePW9KN9fVsQWc2nXzkNU3ueJK1cDoCnWG8QHQsvnX1WBk5aXE18NiDgfoQEviB5D9aLre5Qc2QZf38K"
   ]
  },
- "transactionIndex": 444,
+ "transactionIndex": 111,
  "version": 1
 }

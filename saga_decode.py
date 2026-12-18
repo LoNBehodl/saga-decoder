@@ -1,7 +1,7 @@
-"""Read the Solana signature hidden in a Knights of the Ecoverse picture, then print its onchain memo.
+"""Read the Solana signature hidden in a Knights of Lore picture or video, then print its onchain memo.
 
-Read-only: it asks a public mainnet RPC for one transaction. It never sends anything and never uses a wallet or key.
-The decode side is ported from the KoTE chain_print seal (KOTE-SEAL-v2, with KOTE-SEAL-v1 fallback).
+Read-only: it asks a public mainnet RPC for one transaction. It sends only a read request and never uses a wallet or key.
+The decoder reads the Knights of Lore chain_print seal (KOTE-SEAL-v2, with KOTE-SEAL-v1 fallback).
 KOTE-SEAL-v2: Tile = 20 x 10 blocks of 12 x 12 px (240 x 120 px) at a canonical longest side of 1536 px.
 Each block carries 4 bits in the signs of 4 mid-band DCT coefficient pair differences. Payload: signature (64 B)
 + CRC32 (4 B) + Reed-Solomon 30 parity = 98 B + 2 pilot bytes -> 100 B = 800 bits. Survives X/social resizing
@@ -298,7 +298,7 @@ def decode(img: Image.Image, top=4, watch=None) -> str | None:
     return _decode_v2(img, top=top, watch=watch) or _decode_v1(img, top=top, watch=watch)
 
 
-def decode_video(path):
+def decode_video(path, watch=None):
     """Pool aligned v2 votes from one uncropped, single-entry clip."""
     import cv2
 
@@ -314,7 +314,8 @@ def decode_video(path):
             raise ValueError("Cannot read video or determine frame count.")
         votes = {}
         index = -1
-        for target in np.linspace(0, count - 1, min(25, count), dtype=int):
+        targets = np.linspace(0, count - 1, min(25, count), dtype=int)
+        for step, target in enumerate(targets, 1):
             while index < target:
                 if not video.grab():
                     raise ValueError("Video ended before the reported frame count.")
@@ -331,13 +332,15 @@ def decode_video(path):
             for size, (tiles, weighted) in votes.items():
                 y = _luma(image.resize(size, Image.LANCZOS))
                 tiles.append(_fold(y, 0, 0, weighted_tiles=weighted)[0])
+            if watch:
+                watch("frame", step, len(targets), image, np.mean(next(iter(votes.values()))[0], axis=0))
         for tiles, weighted in votes.values():
-            if sig := _try_tile_v2(np.mean(tiles, axis=0)):
+            if sig := _try_tile_v2(np.mean(tiles, axis=0), watch=watch):
                 return sig
             # Compression can erase the signal in most frames. Pool the five
             # strongest repeated patterns and require the same checksum.
             strongest = sorted(weighted, key=np.linalg.norm, reverse=True)[:5]
-            if sig := _try_tile_v2(np.mean(strongest, axis=0)):
+            if sig := _try_tile_v2(np.mean(strongest, axis=0), watch=watch):
                 return sig
         return None
     finally:
@@ -501,15 +504,27 @@ class Show:
                            highlight=False)
         sz = os.get_terminal_size()
         self.cols, self.lines = sz.columns, sz.lines
+        self.con.height = self.lines
         self.compact = self.lines < 44
         self.img, self.name = img, os.path.basename(os.path.realpath(path))  # realpath: long name, not THE_SA~1.PNG
         self.sixel, self.cell = sixel, cell
         # Size picture and tile dynamically so every element fits balanced in half-screen or fullscreen windows.
         self.th = 15 if self.lines >= 42 else (14 if self.lines >= 36 else 12)
+        self.video = img is None
+        self.preview = self.middle = None
+        if img is not None:
+            self.picture(img)
+        self.t0 = time.monotonic()
+        self.found = False
+        self.folds, self.total, self.tile, self.fixed = 0, 10, None, None
+        self.row = self.th + (6 if self.compact else 8)
+
+    def picture(self, img):
+        self.img = img
         tile_w = TX * 2
         gap = 4 if self.cols >= 96 else 2
         max_tw = min(60, max(26, self.cols - tile_w - gap - 4))
-        cw, ch = cell
+        cw, ch = self.cell
         want_tw = int(round(self.th * (ch / max(1, cw)) * (img.size[0] / max(1, img.size[1]))))
         self.tw = max(24, min(max_tw, want_tw))
         block_w = self.tw + gap + tile_w
@@ -519,10 +534,6 @@ class Show:
         self.tile_pos = (pic_row, pic_col + self.tw + gap)
         self.px = np.asarray(img.convert("RGB").resize((self.tw, self.th * 2), Image.LANCZOS), np.float64)
         self.grey = (self.px @ [0.299, 0.587, 0.114])[..., None] * [0.62, 0.52, 0.36]  # engraving tone
-        self.t0 = time.monotonic()
-        self.found = False
-        self.folds, self.total, self.tile, self.fixed = 0, 10, None, None
-        self.row = pic_row + self.th + (1 if self.compact else 2)  # next free row of the log
 
     def put(self, row, col, renderable, width, clear=True):
         """Draw a renderable at a screen position, clearing only its own width. Returns its height."""
@@ -572,12 +583,14 @@ class Show:
                     grid.append(f"{nib:X} ", style=style)
                 grid.append("\n")
         grid.rstrip()
-        cap = Text("THE SEAL TILE  ", style=f"bold {BONE}").append("one hex digit per block", style=DIM)
+        title = "TILE PREVIEW" if self.video and not self.found else "THE SEAL TILE"
+        cap = Text(title + "  ", style=f"bold {BONE}").append("one hex digit per block", style=DIM)
         if self.found:
             state = Text("LOCKED  ", style=f"bold {GREEN}").append(f"{self.fixed} bytes repaired", style=DIM)
         else:
             bar = min(20, int(self.folds / max(1, self.total) * 20))
-            state = Text(f"ALIGNMENT {self.folds:2d}/{self.total:<2d} ", style=GOLD)
+            label = "FRAMES" if self.video else "ALIGNMENT"
+            state = Text(f"{label} {self.folds:2d}/{self.total:<2d} ", style=GOLD)
             state.append("▰" * bar, style=GOLD).append("▱" * (20 - bar), style=FAINT)
         return Group(cap, grid, state) if self.th <= 12 else Group(cap, Text(""), grid, Text(""), state)
 
@@ -585,13 +598,18 @@ class Show:
         head = Table.grid(expand=True)
         head.add_column()
         head.add_column(justify="right")
-        head.add_row(Text("SAGA DECODER", style=f"bold {GOLD}"), Text("KOTE-SEAL-v2", style=DIM))
-        head.add_row(Text("Reads the hidden seal in a picture.", style=BONE),
+        head.add_row(Text("SAGA DECODER", style=f"bold {GOLD}"), Text("Knights of Lore · $LORE", style=DIM))
+        head.add_row(Text("Reads the hidden seal in a video." if self.video else "Reads the hidden seal in a picture.", style=BONE),
                      Text(f"{self.name} · {self.img.size[0]}×{self.img.size[1]}", style=DIM))
         self.put(1, 1, Panel(head, box=box.DOUBLE, border_style=GOLD, padding=(0, 2)), self.cols)
 
     def frame(self, live=None):
-        if not self.found:
+        if self.preview is not None and self.preview is not self.img:
+            first = self.img is None
+            self.picture(self.preview)
+            if first:
+                self.header()
+        if not self.found and self.img is not None:
             self.put(*self.pic, self._picture(time.monotonic()), self.tw, clear=False)  # it fills its own area
             self.put(*self.tile_pos, self._tile(), self.cols - self.tile_pos[1])
         if live is not None:
@@ -677,17 +695,27 @@ def show_run(a, img) -> int:
 
 
 def _show(a, s, img) -> int:
-    s.header()
-    s.pause(0.8)
+    if not s.video:
+        s.header()
+        s.pause(0.8)
 
     def watch(kind, *args):
-        if kind == "fold":
+        if kind == "frame":
+            s.folds, s.total, s.preview, s.tile = args
+            if s.folds == s.total // 2 + 1:
+                s.middle = s.preview
+        elif kind == "fold":
             s.folds, s.total, s.tile = args
         else:
             s.tile, s.fixed = args
     t_scan = time.monotonic()
     live_scan = lambda i: stage("READING PIXELS FOR THE SEAL", "12x12 pixel blocks, 4 bits each", spin=i // 3)
-    sig = s.wait(lambda: decode(img, watch=watch), live_scan)
+    if s.video:
+        sig = s.wait(lambda: decode_video(a.picture, watch=watch), live_scan)
+        s.preview = s.middle
+        s.frame()
+    else:
+        sig = s.wait(lambda: decode(img, watch=watch), live_scan)
     if sig is not None and (rem := 0.9 - (time.monotonic() - t_scan)) > 0:
         s.pause(rem, live_scan(0))  # let the cypherpunk scan sweep before snapping into focus
     if sig is None:
@@ -723,7 +751,9 @@ def _show(a, s, img) -> int:
         s.log(stage("THE LEDGER HAS NO SUCH TRANSACTION.", color=EMBER))
         return hold(s, a, 2)
     when = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(tx["blockTime"])) if tx.get("blockTime") else ""
-    s.log(stage("TRANSACTION FOUND ON THE LEDGER", f"slot {tx['slot']:,} · {when}", done=True))
+    failed = (tx.get("meta") or {}).get("err") is not None
+    status = "TRANSACTION FAILED" if failed else "TRANSACTION FOUND ON THE LEDGER"
+    s.log(stage(status, f"slot {tx['slot']:,} · {when}", done=not failed, color=EMBER))
     if not s.compact:
         s.row += 1
     found = memos(tx)
@@ -793,11 +823,11 @@ def read_input(a):
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description="Decode a KoTE picture or single-entry video and show its memo.")
+    ap = argparse.ArgumentParser(description="Decode a Knights of Lore picture or single-entry video and show its memo.")
     source = ap.add_mutually_exclusive_group()
     source.add_argument("picture", nargs="?")
     source.add_argument("--paste", action="store_true", help="read a copied picture or file")
-    ap.add_argument("--video", action="store_true", help="read one local single-entry clip in plain mode")
+    ap.add_argument("--video", action="store_true", help="read one local single-entry clip")
     ap.add_argument("--rpc", default=RPC, help=f"mainnet RPC address (default {RPC})")
     ap.add_argument("--no-fetch", action="store_true", help="decode the signature and skip the Solana lookup")
     ap.add_argument("--plain", action="store_true", help="plain text output (automatic when not in a terminal)")
@@ -812,7 +842,7 @@ def main(argv=None) -> int:
         img = read_input(a)
         if getattr(img, "is_animated", False):
             print("Animated picture. Reading the first frame only.", file=sys.stderr)
-        if img is not None and not a.plain and sys.stdout.isatty():
+        if not a.plain and sys.stdout.isatty():
             result = show_run(a, img)
             pause = False
             return result
